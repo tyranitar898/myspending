@@ -68,10 +68,14 @@ myspending/
 │   │   │   ├── records-table.tsx          # client: shadcn Table
 │   │   │   └── category-cell.tsx          # client: per-row Select fires action
 │   │   ├── trends/
-│   │   │   ├── page.tsx                   # RSC: range picker + chart toggle + side panel
+│   │   │   ├── page.tsx                   # RSC: range + granularity + chart toggle + side panel
 │   │   │   ├── chart-toggle.tsx           # client: shadcn ToggleGroup
+│   │   │   ├── granularity-toggle.tsx     # client: month / week
+│   │   │   ├── range-fields.tsx           # client: from/to inputs (month or date)
 │   │   │   ├── trend-chart.tsx            # client: Recharts switch on mode
-│   │   │   └── category-totals-panel.tsx  # RSC: per-category totals + MoM
+│   │   │   ├── category-totals-panel.tsx  # RSC: per-category totals + MoM/WoW
+│   │   │   └── persist-params.tsx         # client: mirror URL params to localStorage
+│   │   ├── upload-progress.tsx            # client: layout-level upload provider + bottom progress bar
 │   │   └── settings/categories/
 │   │       ├── page.tsx                   # CRUD categories
 │   │       └── category-form.tsx
@@ -124,8 +128,16 @@ myspending/
 │   ├── migrations/
 │   │   ├── 0001_init.sql                  # tables + indexes
 │   │   ├── 0002_seed_categories.sql       # 11 default categories
-│   │   └── 0003_view_monthly_totals.sql   # SQL view for trends
+│   │   ├── 0003_view_monthly_totals.sql   # monthly_category_totals view
+│   │   └── 0004_view_weekly_totals.sql    # weekly_category_totals view
 │   └── README.md
+│
+├── scripts/                               # local CLI helpers (npx tsx --env-file=.env.local)
+│   ├── audit-categories.ts                # read-only summary of statements / txns / classification
+│   ├── import-pdfs-local.ts               # mirrors uploadStatement; bypasses server-only
+│   ├── reclassify-uncategorized.ts        # serial LLM pass over rows with category_id IS NULL
+│   ├── create-bucket.ts                   # one-shot Storage bucket creation
+│   └── debug-pdf-*.ts, test-llm.ts        # parser/LLM debugging scaffolding
 │
 ├── middleware.ts
 ├── tailwind.config.ts
@@ -261,6 +273,22 @@ where amount_cents > 0    -- exclude credits/payments from spending totals
 group by 1, 2;
 ```
 
+`db/migrations/0004_view_weekly_totals.sql`:
+
+```sql
+-- Same shape as monthly_category_totals but bucketed by ISO week.
+-- date_trunc('week', ...) returns the Monday of the week containing the date.
+create or replace view weekly_category_totals as
+select
+  date_trunc('week', posted_date)::date as week,
+  category_id,
+  sum(amount_cents) as total_cents,
+  count(*) as txn_count
+from transactions
+where amount_cents > 0
+group by 1, 2;
+```
+
 ## 5. Parsing pipeline (`./parse`)
 
 Package: `pdf-parse@^1.1.1`. Declare `serverExternalPackages: ['pdf-parse']` in `next.config.ts`.
@@ -277,8 +305,8 @@ parseChaseStatement(buffer: Buffer): Promise<{
 
 Files:
 - **`parse/pdf-text.ts`** — Wraps `pdf-parse`; imports `pdf-parse/lib/pdf-parse.js` directly to avoid the CJS test-fixture quirk. Returns `{ text, pageCount }`.
-- **`parse/chase/sections.ts`** — Splits raw text by Chase headers (`ACCOUNT ACTIVITY`, `PAYMENTS, CREDITS AND ADJUSTMENTS`, `PURCHASE`, `FEES CHARGED`, `INTEREST CHARGED`). Returns `{ purchases, payments, fees, headerBlock }`.
-- **`parse/chase/regex.ts`** — Per-section line regex. Purchase line shape: `^(\d{2}/\d{2})\s+(.+?)\s+([-]?\$?[\d,]+\.\d{2})$`. Extracts statement period (`Opening/Closing Date`) and last4 from headerBlock. Exports `parsePurchaseLine`, `parsePaymentLine`, `parseHeader`.
+- **`parse/chase/sections.ts`** — Splits raw text by Chase headers (`PAYMENTS, CREDITS AND ADJUSTMENTS` / `PAYMENTS AND OTHER CREDITS`, `PURCHASE(S)`, `FEES CHARGED`, `INTEREST CHARGED`). Returns `{ purchases, payments, fees, interest, headerBlock }`. **Patterns are case-sensitive and end-anchored** (`/^\s*PURCHASES?\s*$/`); a case-insensitive match also fires on the mixed-case summary lines at the top of every statement (`Purchases +$241.36`, `Fees Charged $0.00`), which would push the `Opening/Closing Date` line out of `headerBlock` and break period extraction.
+- **`parse/chase/regex.ts`** — Per-section line regex. Purchase line shape: `^(\d{2}/\d{2})\s+(.+?)\s+([-]?\$?[\d,]+\.\d{2})$`. Extracts statement period (`Opening/Closing Date`) and last4 from headerBlock. Exports `extractTxnLines`, `extractStatementPeriod`, `extractAccountLast4`. Note: `parseChaseStatement` scans `headerBlock` for txn lines too — pdf-parse extracts text by visual Y-position and on many Chase statements the `PURCHASES` divider lands *after* the txn rows, orphaning 50+ txns/file. Sign of the amount distinguishes credits from purchases.
 - **`parse/chase/normalize.ts`** — `parseAmountToCents("$1,234.56") → 123456`; `parseShortDate("11/03", year)` handles Dec→Jan rollover using statement period.
 - **`parse/chase/llm-fallback.ts`** — When a section's `$`-count is materially higher than parsed-row count (or zero rows extracted), call Haiku with section text and a strict JSON schema. `@anthropic-ai/sdk@^0.39.0`, model from `ANTHROPIC_MODEL` env. Records section name in `parserNotes.llmSections`.
 - **`parse/dedupe.ts`** — `dedupeKey(tx) = sha1(posted_date|amount_cents|normalizedDescription)`. Used both in-statement (collapse identicals) and at insert time via the `unique(statement_id, dedupe_key)` constraint.
@@ -305,7 +333,7 @@ Files:
   - `contains` (substring) → 0.6
 
   Picks highest-confidence match; ties broken by most recent `created_at` (newer manual rules win).
-- **`classify/llm.ts`** — Invoked only when no rule matches. Sends description + the live category list to Haiku, asks for `{label, confidence}` JSON. Validates `label ∈ categories`. If LLM confidence < 0.5, classifies as `other` with the LLM's reported confidence.
+- **`classify/llm.ts`** — Invoked only when no rule matches. Sends description + the live category list to Haiku, asks for `{label, confidence}` JSON. Validates `label ∈ categories`. If LLM confidence < 0.5, classifies as `other` with the LLM's reported confidence. **Callers must invoke serially**, not via `Promise.all` — Anthropic rate-limits on big statements and the catch in `classify` swallows the failure, silently leaving rows uncategorized. `app/actions/upload-statement.ts` and `classify/reclassify.ts` both use a `for` loop for this reason.
 - **`classify/learn-rule.ts`** — Called from `updateTransactionCategory`. Deactivates any active rule whose pattern equals the merchant token (`update ... set is_active=false`). Inserts new rule with `pattern = firstMerchantToken(normalizedDesc)`, `match_type='prefix'`, `confidence=0.85`, `source='manual'`.
 - **`classify/reclassify.ts`** — `reclassifyAll()`: streams all transactions in batches of 500, runs `classify()` on each `description_normalized`, updates rows whose category changes, writes a `classification_history` row with `source='cascade'`. **Skips rows whose latest history entry is `source='manual'`** UNLESS the new rule's confidence exceeds the manual confidence — protects manual edits from being clobbered by lower-confidence rules.
 - **`classify/types.ts`** — `ClassifyResult`, `Rule`, `MatchType`.
@@ -320,7 +348,7 @@ Files:
 
 ## 8. Frontend tabs
 
-Common chrome — `app/(app)/layout.tsx`: shadcn `Tabs` across the top with three triggers (Import / Records / Trends), shadcn `Toaster`, max-width container.
+Common chrome — `app/(app)/layout.tsx`: shadcn `Tabs` across the top with three triggers (Import / Records / Trends), shadcn `Toaster`, max-width container. Children are wrapped in `UploadProgressProvider` (`app/(app)/upload-progress.tsx`) so an in-flight `uploadStatement` survives client-side navigation between sub-tabs and shows a fixed-bottom indeterminate progress bar from any page.
 
 ### Import tab — `app/(app)/import/page.tsx`
 - **Server actions**: `uploadStatement(formData)`
@@ -331,23 +359,27 @@ Common chrome — `app/(app)/layout.tsx`: shadcn `Tabs` across the top with thre
 
 ### Records tab — `app/(app)/records/page.tsx`
 - **Server actions**: `updateTransactionCategory(txId, categoryId)`
-- **URL state**: `?from=&to=&category=&statement=&minConfidence=&sort=date.desc`
+- **URL state**: `?from=&to=&category=&minConfidence=&sort=date.desc`
 - **Components**:
-  - `filters-bar.tsx` — Category `Select`, two date `DatePicker`s, confidence `Slider`, statement `Select`. Updates URL via `useRouter().replace`.
+  - `filters-bar.tsx` — Category `Select`, two `<input type="date">`s, native `<input type="range">` for min confidence. (Statement filter was removed — random-string filenames weren't useful as a UI affordance. The base-ui `Slider` was swapped for native because the wrapper didn't drive URL state reliably.) The Category `Select`'s `<SelectValue>` uses a render-prop child to display "All" instead of the literal `__all__` sentinel value; base-ui's `Select.Value` does NOT auto-render the selected item's children.
   - `records-table.tsx` — shadcn `Table`. Columns: date, description (tooltip showing raw), category (`category-cell.tsx`), amount, confidence (`<ConfidenceBadge/>`), source.
   - `category-cell.tsx` — inline `Select` of categories. On change calls `updateTransactionCategory`; toasts; `revalidatePath('/records')`.
-- **shadcn**: `Table`, `Select`, `Popover` + `Calendar` (DatePicker), `Slider`, `Badge`, `Tooltip`, `Toast`
+- **shadcn**: `Table`, `Select`, `Badge`, `Tooltip`, `Toast`
 
 ### Trends tab — `app/(app)/trends/page.tsx`
 - **Server actions**: none (read-only RSC queries)
-- **URL state**: `?from=&to=&mode=lines|stacked|small`
+- **URL state**: `?from=&to=&mode=lines|stacked|small&granularity=month|week`
 - **Components**:
-  - `chart-toggle.tsx` — shadcn `ToggleGroup` with three options.
+  - `chart-toggle.tsx` — chart-style buttons (Lines / Stacked / Small multiples).
+  - `granularity-toggle.tsx` — Monthly / Weekly toggle. Switching clears `from`/`to` since they don't translate cleanly between buckets; the page picks a sensible default per granularity.
+  - `range-fields.tsx` — `<input type="month">` for monthly, `<input type="date">` for weekly (page snaps to Monday via `weekStart`).
   - `trend-chart.tsx` — client component switching on `mode`:
     - `lines`: Recharts `LineChart` with one `Line` per category
     - `stacked`: Recharts `AreaChart` with `stackId="1"` per category
     - `small`: CSS grid of `LineChart` instances, one per category
-  - `category-totals-panel.tsx` — RSC side panel: per-category total for selected range + MoM delta arrow.
+  - `category-totals-panel.tsx` — RSC side panel: per-category total for selected range + delta vs prior bucket (MoM for monthly, WoW for weekly).
+  - `persist-params.tsx` — mirrors `from`/`to`/`mode`/`granularity` to `localStorage` (key `myspending:trends-params`) on every change, restores on a bare `/trends` URL. Lets the user navigate away and back without losing their view.
+- **Data source**: `monthly_category_totals` for monthly, `weekly_category_totals` for weekly (column names `month` / `week` respectively).
 - **Recharts** (`recharts@^2.15.0`): `LineChart`, `Line`, `AreaChart`, `Area`, `XAxis`, `YAxis`, `CartesianGrid`, `Tooltip`, `Legend`, `ResponsiveContainer`
 
 ### Categories settings — `app/(app)/settings/categories/page.tsx`
@@ -398,9 +430,9 @@ APP_SESSION_SECRET=
 7. Configure path aliases in `tsconfig.json` (§3)
 8. Scaffold `parse/` and `classify/` directories (skeletons first)
 9. Create Supabase project; capture URL + service role key
-10. `brew install supabase/tap/supabase`; `supabase login`; `supabase link --project-ref <ref>`
-11. Write migrations (§4); apply with `supabase db push`
-12. Create private Storage bucket `statements`
+10. `npx supabase login`; `npx supabase link --project-ref <ref>`. (CLI ships as a devDep; no `brew` required.)
+11. Write migrations (§4). The CLI looks at `supabase/migrations/` but the canonical location is `db/migrations/` — copy each new file over with a 14-digit timestamp prefix (`20260430190001_init.sql`), then `npx supabase db push`. `/supabase/` is gitignored (CLI cache contains the project ref).
+12. Create private Storage bucket `statements` (run `npx tsx --env-file=.env.local scripts/create-bucket.ts` or do it via the Supabase dashboard).
 13. Author `middleware.ts` and `/login` page (§8)
 14. Build Import tab end-to-end first (best verification target)
 15. Build classifier with rules-only path (defer LLM until parser produces real data)
@@ -423,7 +455,7 @@ End-to-end smoke test on the deployed app:
    - `?category=restaurants` URL shows prior coffee-shop rows under restaurants
    - `classification_rules`: new active rule with `pattern=<merchant token>`; prior conflicting rule `is_active=false`
    - `classification_history`: one `manual` row + `cascade` rows for siblings
-6. **Trends**: set range to last 6 months; toggle through `lines`/`stacked`/`small`; chart and side panel both update with non-zero totals + MoM deltas. Narrow to one month; verify MoM compares correctly to prior month.
+6. **Trends**: set range to last 6 months; toggle through `lines`/`stacked`/`small`; chart and side panel both update with non-zero totals + delta-vs-prior-bucket arrows. Switch granularity to Weekly; range resets to last 12 weeks; chart re-renders against `weekly_category_totals`; deltas now compare last week vs the prior week. Navigate to `/records` and back via the nav — range/mode/granularity persist (mirrored to `localStorage`).
 7. **Confidence filter**: drag confidence slider to ≥0.9; only rule-matched (or LLM-high-confidence) rows remain.
 8. **LLM fallback** (manual): upload a PDF with a section the regex can't parse (or temporarily break the regex). `statements.parser_notes.llmSections` contains the section name; transactions still appear in Records.
 
@@ -451,7 +483,6 @@ Each commit is small, reviewable, and leaves the tree in a working state. You ap
 Committed backlog — out of scope for v1 build, but planned:
 
 - **Y-axis % toggle in Trends** (share of monthly spend) — easy add, normalize per month before charting.
-- **Weekly granularity** — `date_trunc('week', ...)` view variant + a granularity toggle on Trends.
 - **Multi-account / multi-card support** — a `cards` table, `card_id` FK on `statements` and `transactions`. Deferred until a second card is needed.
 - **Mobile layout** — Trends small-multiples needs different breakpoint strategy; Records table needs horizontal scroll polish.
 - **CSV export** of filtered Records.

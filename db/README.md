@@ -35,4 +35,5 @@ Row-level security is **disabled** on all tables. This is intentional for v1: th
 
 ## Views
 
-- `monthly_category_totals` — used by the Trends tab. Aggregates positive amounts per month per category.
+- `monthly_category_totals` — used by the Trends tab. Sums `amount_cents` per (month, category), so refunds net against purchases in the same category and a bucket can go negative.
+- `weekly_category_totals` — same shape, bucketed by ISO week (Monday). Used by Trends when granularity is set to weekly.
