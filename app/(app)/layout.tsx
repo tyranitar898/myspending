@@ -3,6 +3,9 @@ import { TabsNav } from "@/components/tabs-nav";
 import { logout } from "@/app/actions/login";
 import { Button } from "@/components/ui/button";
 
+// Every (app) route reads from Supabase / cookies; never statically prerender.
+export const dynamic = "force-dynamic";
+
 export default function AppLayout({ children }: { children: React.ReactNode }) {
   return (
     <div className="flex flex-1 flex-col">
