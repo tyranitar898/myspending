@@ -5,7 +5,6 @@ import { RecordsTable, type RecordRow } from "./records-table";
 
 type SearchParams = Promise<{
   category?: string;
-  statement?: string;
   from?: string;
   to?: string;
   minConfidence?: string;
@@ -19,23 +18,16 @@ export default async function RecordsPage({
   const params = await searchParams;
   const sb = createServiceClient();
 
-  const [categoriesRes, statementsRes] = await Promise.all([
-    sb
-      .from("categories")
-      .select("id, label, sort_order")
-      .eq("is_archived", false)
-      .order("sort_order"),
-    sb
-      .from("statements")
-      .select("id, filename, period_from")
-      .order("uploaded_at", { ascending: false }),
-  ]);
+  const categoriesRes = await sb
+    .from("categories")
+    .select("id, label, sort_order")
+    .eq("is_archived", false)
+    .order("sort_order");
 
   const categories = (categoriesRes.data ?? []).map((c) => ({
     id: c.id,
     label: c.label,
   }));
-  const statements = statementsRes.data ?? [];
 
   let q = sb
     .from("transactions")
@@ -46,7 +38,6 @@ export default async function RecordsPage({
     .limit(1000);
 
   if (params.category) q = q.eq("category_id", params.category);
-  if (params.statement) q = q.eq("statement_id", params.statement);
   if (params.from) q = q.gte("posted_date", params.from);
   if (params.to) q = q.lte("posted_date", params.to);
   if (params.minConfidence) {
@@ -66,7 +57,7 @@ export default async function RecordsPage({
           <CardTitle>Records</CardTitle>
         </CardHeader>
         <CardContent className="flex flex-col gap-4">
-          <FiltersBar categories={categories} statements={statements} />
+          <FiltersBar categories={categories} />
           {error ? (
             <p className="text-sm text-destructive">
               Failed to load: {error.message}

@@ -1,43 +1,23 @@
 "use client";
 
-import { useCallback, useState, useTransition } from "react";
+import { useCallback } from "react";
 import { useDropzone } from "react-dropzone";
-import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
-import { uploadStatement } from "@/app/actions/upload-statement";
+import { useUploadProgress } from "../upload-progress";
 
 export function UploadDropzone() {
-  const [pending, startTransition] = useTransition();
-  const [filename, setFilename] = useState<string | null>(null);
+  const { status, startUpload } = useUploadProgress();
+  const pending = status.state === "uploading";
 
-  const onDrop = useCallback((accepted: File[]) => {
-    const file = accepted[0];
-    if (!file) return;
-    setFilename(file.name);
-
-    const formData = new FormData();
-    formData.append("file", file);
-
-    startTransition(async () => {
-      const result = await uploadStatement(formData);
-      if (!result.ok) {
-        toast.error(messageForError(result.error), { description: result.message });
-        setFilename(null);
-        return;
-      }
-      toast.success(
-        `Imported ${result.txnCount} transactions (${result.period.from} → ${result.period.to})`,
-        {
-          description:
-            result.status === "partial"
-              ? "Some sections were sparse — review before trusting totals."
-              : undefined,
-        },
-      );
-      setFilename(null);
-    });
-  }, []);
+  const onDrop = useCallback(
+    (accepted: File[]) => {
+      const file = accepted[0];
+      if (!file) return;
+      startUpload(file);
+    },
+    [startUpload],
+  );
 
   const { getRootProps, getInputProps, isDragActive } = useDropzone({
     onDrop,
@@ -46,6 +26,8 @@ export function UploadDropzone() {
     multiple: false,
     disabled: pending,
   });
+
+  const filename = pending ? status.filename : null;
 
   return (
     <div
@@ -75,15 +57,4 @@ export function UploadDropzone() {
       </Button>
     </div>
   );
-}
-
-function messageForError(error: "duplicate" | "parse_failed" | "invalid_input"): string {
-  switch (error) {
-    case "duplicate":
-      return "Duplicate statement";
-    case "parse_failed":
-      return "Couldn't parse the statement";
-    case "invalid_input":
-      return "Invalid file";
-  }
 }

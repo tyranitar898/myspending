@@ -34,6 +34,11 @@ export async function parseChaseStatement(buffer: Buffer): Promise<ParsedStateme
 
   const purchases = collectFromSection(sections.purchases, period, false);
   const payments = collectFromSection(sections.payments, period, true);
+  // Some Chase PDFs put the section divider lines AFTER the transaction
+  // rows in pdf-parse's text output, so the rows land in headerBlock and
+  // get orphaned. Pick those up too — sign of the amount already
+  // distinguishes credits from purchases, so we can treat them as purchases.
+  const orphans = collectFromSection(sections.headerBlock, period, false);
 
   // LLM fallback for any section the regex parsed sparsely.
   const useLlm = Boolean(process.env.ANTHROPIC_API_KEY);
@@ -67,7 +72,7 @@ export async function parseChaseStatement(buffer: Buffer): Promise<ParsedStateme
     llmSections.push("payments");
   }
 
-  const txns = dedupeWithin([...purchases.txns, ...payments.txns]);
+  const txns = dedupeWithin([...purchases.txns, ...payments.txns, ...orphans.txns]);
 
   return {
     transactions: txns,
