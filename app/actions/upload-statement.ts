@@ -102,23 +102,35 @@ export async function uploadStatement(formData: FormData): Promise<UploadResult>
 
   if (parsed.transactions.length > 0) {
     const rules = await loadActiveRules();
-    const txRows = await Promise.all(
-      parsed.transactions.map(async (t) => {
-        const c = await classify(t.description_raw, rules);
-        return {
-          statement_id: stmt.id,
-          posted_date: t.posted_date,
-          description_raw: t.description_raw,
-          description_normalized: t.description_normalized,
-          amount_cents: t.amount_cents,
-          category_id: c.confidence > 0 ? c.label : null,
-          classification_source: c.source,
-          classification_confidence: c.confidence,
-          classification_rule_id: c.rule_id ?? null,
-          dedupe_key: t.dedupe_key,
-        };
-      }),
-    );
+    // Serial — Promise.all here triggers Anthropic rate limits on big
+    // statements (~80+ txns), which silently leaves rows uncategorized.
+    const txRows: Array<{
+      statement_id: string;
+      posted_date: string;
+      description_raw: string;
+      description_normalized: string;
+      amount_cents: number;
+      category_id: string | null;
+      classification_source: string;
+      classification_confidence: number;
+      classification_rule_id: string | null;
+      dedupe_key: string;
+    }> = [];
+    for (const t of parsed.transactions) {
+      const c = await classify(t.description_raw, rules);
+      txRows.push({
+        statement_id: stmt.id,
+        posted_date: t.posted_date,
+        description_raw: t.description_raw,
+        description_normalized: t.description_normalized,
+        amount_cents: t.amount_cents,
+        category_id: c.confidence > 0 ? c.label : null,
+        classification_source: c.source,
+        classification_confidence: c.confidence,
+        classification_rule_id: c.rule_id ?? null,
+        dedupe_key: t.dedupe_key,
+      });
+    }
 
     for (let i = 0; i < txRows.length; i += INSERT_BATCH) {
       const slice = txRows.slice(i, i + INSERT_BATCH);

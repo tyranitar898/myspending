@@ -9,21 +9,15 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { Slider } from "@/components/ui/slider";
 import { Button } from "@/components/ui/button";
-
-function firstNumber(v: number | readonly number[]): number {
-  return Array.isArray(v) ? v[0] : (v as number);
-}
 
 type Props = {
   categories: { id: string; label: string }[];
-  statements: { id: string; filename: string; period_from: string | null }[];
 };
 
 const ALL = "__all__";
 
-export function FiltersBar({ categories, statements }: Props) {
+export function FiltersBar({ categories }: Props) {
   const router = useRouter();
   const params = useSearchParams();
   const [, startTransition] = useTransition();
@@ -50,33 +44,19 @@ export function FiltersBar({ categories, statements }: Props) {
           onValueChange={(v) => update({ category: v ?? null })}
         >
           <SelectTrigger size="sm" className="w-[180px]">
-            <SelectValue />
+            <SelectValue>
+              {(value: string) =>
+                value === ALL
+                  ? "All"
+                  : categories.find((c) => c.id === value)?.label ?? value
+              }
+            </SelectValue>
           </SelectTrigger>
           <SelectContent>
             <SelectItem value={ALL}>All</SelectItem>
             {categories.map((c) => (
               <SelectItem key={c.id} value={c.id}>
                 {c.label}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      </Field>
-
-      <Field label="Statement">
-        <Select
-          value={params.get("statement") ?? ALL}
-          onValueChange={(v) => update({ statement: v ?? null })}
-        >
-          <SelectTrigger size="sm" className="w-[220px]">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value={ALL}>All</SelectItem>
-            {statements.map((s) => (
-              <SelectItem key={s.id} value={s.id}>
-                {s.filename}
-                {s.period_from ? ` (${s.period_from.slice(0, 7)})` : ""}
               </SelectItem>
             ))}
           </SelectContent>
@@ -102,16 +82,17 @@ export function FiltersBar({ categories, statements }: Props) {
       </Field>
 
       <Field label={`Min confidence: ${Math.round(minConfidencePct)}%`}>
-        <Slider
-          className="w-[160px]"
-          value={[minConfidencePct]}
+        <input
+          type="range"
           min={0}
           max={100}
           step={5}
-          onValueChange={(v) => {
-            const n = firstNumber(v);
+          value={minConfidencePct}
+          onChange={(e) => {
+            const n = Number(e.target.value);
             update({ minConfidence: n === 0 ? null : (n / 100).toString() });
           }}
+          className="h-9 w-[160px] cursor-pointer"
         />
       </Field>
 
