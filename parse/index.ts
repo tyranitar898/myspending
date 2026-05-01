@@ -8,6 +8,7 @@ import {
   extractTxnLines,
   type RawTxnLine,
 } from "./chase/regex";
+import { llmExtractSection } from "./chase/llm-fallback";
 import {
   normalizeDescription,
   parseAmountToCents,
@@ -31,21 +32,42 @@ export async function parseChaseStatement(buffer: Buffer): Promise<ParsedStateme
   const warnings: string[] = [];
   const llmSections: string[] = [];
 
-  // For v1 (no LLM yet), we only run the regex parser. Commit 13 wires
-  // the LLM fallback for sections whose regex haul looks suspicious.
   const purchases = collectFromSection(sections.purchases, period, false);
   const payments = collectFromSection(sections.payments, period, true);
 
-  const txns = dedupeWithin([...purchases.txns, ...payments.txns]);
-
-  if (purchases.suspicious) {
-    warnings.push("purchases section parsed sparsely");
+  // LLM fallback for any section the regex parsed sparsely.
+  const useLlm = Boolean(process.env.ANTHROPIC_API_KEY);
+  if (useLlm && purchases.suspicious) {
+    try {
+      const extra = await llmFallbackForSection(sections.purchases, period, false);
+      purchases.txns.push(...extra);
+      llmSections.push("purchases");
+    } catch (e) {
+      warnings.push(
+        `purchases LLM fallback failed: ${e instanceof Error ? e.message : "unknown"}`,
+      );
+    }
+  } else if (purchases.suspicious) {
+    warnings.push("purchases section parsed sparsely (no LLM key configured)");
     llmSections.push("purchases");
   }
-  if (payments.suspicious) {
-    warnings.push("payments section parsed sparsely");
+
+  if (useLlm && payments.suspicious) {
+    try {
+      const extra = await llmFallbackForSection(sections.payments, period, true);
+      payments.txns.push(...extra);
+      llmSections.push("payments");
+    } catch (e) {
+      warnings.push(
+        `payments LLM fallback failed: ${e instanceof Error ? e.message : "unknown"}`,
+      );
+    }
+  } else if (payments.suspicious) {
+    warnings.push("payments section parsed sparsely (no LLM key configured)");
     llmSections.push("payments");
   }
+
+  const txns = dedupeWithin([...purchases.txns, ...payments.txns]);
 
   return {
     transactions: txns,
@@ -100,6 +122,15 @@ function toTx(
     amount_cents,
     dedupe_key: dedupeKey({ posted_date, amount_cents, description_normalized }),
   };
+}
+
+async function llmFallbackForSection(
+  sectionText: string,
+  period: { from: string; to: string },
+  isPaymentSection: boolean,
+): Promise<Tx[]> {
+  const raw = await llmExtractSection(sectionText);
+  return raw.map((r) => toTx(r, period, isPaymentSection));
 }
 
 function dedupeWithin(txns: Tx[]): Tx[] {
